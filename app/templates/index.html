@@ -25,6 +25,7 @@
            font-size:12px; font-weight:600; }
   .b-idle     { background:#e5e7eb; color:#374151; }
   .b-pending  { background:#fef3c7; color:#92400e; }
+  .b-preparing{ background:#dbeafe; color:#1e40af; }
   .b-switched { background:#d1fae5; color:#065f46; }
   .b-failed   { background:#fee2e2; color:#991b1b; }
   .b-active   { background:#dbeafe; color:#1e40af; }
@@ -67,7 +68,14 @@
     <div style="margin-top:12px">
       <button class="primary" id="btn-start">启动新一轮轮换</button>
       <button id="btn-retry">重试失败包（只处理未换的包）</button>
+      <label class="muted" style="margin-left:12px">
+        单包密文准备放慢
+        <input id="prepare-seconds" type="number" min="0" max="30" step="1"
+               style="width:64px" value="0"> 秒
+        <button id="btn-prepare" style="margin-left:4px">应用</button>
+      </label>
     </div>
+    <div id="preparing-hint" class="muted" style="margin-top:8px"></div>
     <div class="error" id="round-error"></div>
     <div class="okmsg" id="round-ok"></div>
   </section>
@@ -91,7 +99,8 @@
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const STATUS_LABEL = {idle:"未参与",pending:"待切换",switched:"已切换",failed:"切换失败"};
+const STATUS_LABEL = {idle:"未参与",pending:"待切换",preparing:"正在准备新密文",
+                     switched:"已切换",failed:"切换失败"};
 
 function flash(error, ok) {
   $("round-error").textContent = error || "";
@@ -113,6 +122,15 @@ async function refresh() {
   renderKeys(state.keys);
   renderRound(state.active_round, state.archives);
   renderArchives(state.archives, state.active_round);
+  const prepInput = $("prepare-seconds");
+  if (document.activeElement !== prepInput) {
+    prepInput.value = state.prepare_seconds ?? 0;
+  }
+  $("preparing-hint").textContent = state.preparing_archive_id
+    ? `后台正在为 ${state.preparing_archive_id} 准备新密文` +
+      `（额外耗时 ${state.prepare_seconds}s）；此时暂停会立即生效，` +
+      `该包在准备结果提交前不会再被改动。`
+    : "";
 }
 
 function renderKeys(keys) {
@@ -136,6 +154,7 @@ function renderRound(round, archives) {
     info.innerHTML = '<span class="muted">无进行中的轮次。点击下方按钮启动。</span>';
   } else {
     const nPending = archives.filter(a => a.status === "pending").length;
+    const nPreparing = archives.filter(a => a.status === "preparing").length;
     const nFailed  = archives.filter(a => a.status === "failed").length;
     const nPaused  = archives.filter(a => a.paused).length;
     info.innerHTML = `
@@ -144,6 +163,7 @@ function renderRound(round, archives) {
            新密钥 <code>${esc(round.new_key_id)}</code></div>
       <div>状态 <b>${round.state === "active" ? "进行中" : "已完成"}</b></div>
       <div>待切换 <b>${nPending}</b></div>
+      <div>正在准备 <b>${nPreparing}</b></div>
       <div>已切换 <b>${round.switched_count}</b></div>
       <div>失败 <b style="color:#b91c1c">${nFailed}</b></div>
       <div>暂停 <b>${nPaused}</b></div>
@@ -158,8 +178,8 @@ function renderArchives(archives, round) {
   $("arch-count").textContent = archives.length;
   $("archives-body").innerHTML = archives.map(a => {
     const inRound = !!round && a.key_id !== round.new_key_id
-                    && (a.status === "pending" || a.status === "failed"
-                        || a.paused);
+                    && (a.status === "pending" || a.status === "preparing"
+                        || a.status === "failed" || a.paused);
     const canPause = a.status !== "switched";
     return `
     <tr>
@@ -196,7 +216,10 @@ window.retire = async (keyId) => {
 };
 window.togglePause = async (id, paused) => {
   flash("", "");
-  try { await post(`/api/archives/${id}/pause`, {paused: !!paused}); }
+  try {
+    await post(`/api/archives/${id}/pause`, {paused: !!paused});
+    if (paused) flash("", "暂停已生效：该包若正在准备新密文，本次准备结果将被丢弃。");
+  }
   catch (e) { flash(e.message); }
   refresh();
 };
@@ -218,6 +241,15 @@ $("btn-retry").onclick = async () => {
   flash("", "");
   try { const r = await post("/api/rotation/retry");
         flash("", `已把 ${r.requeued} 个失败包重新排队。`);
+  } catch (e) { flash(e.message); }
+  refresh();
+};
+$("btn-prepare").onclick = async () => {
+  flash("", "");
+  try {
+    const r = await post("/api/prepare",
+                         {seconds: parseFloat($("prepare-seconds").value || "0")});
+    flash("", `单包密文准备放慢 ${r.prepare_seconds} 秒（只影响之后领取的包）。`);
   } catch (e) { flash(e.message); }
   refresh();
 };

@@ -11,5 +11,7 @@ services:
     environment:
       ARCHIVE_DB_PATH: /data/archive.db
       ROTATION_TICK_SECONDS: "0.8"
+      # 默认放慢单包密文准备，方便在网页上试跑“准备中被暂停”
+      ROTATION_PREPARE_SECONDS: "0"
       SEED_SAMPLES: "5"
     restart: unless-stopped

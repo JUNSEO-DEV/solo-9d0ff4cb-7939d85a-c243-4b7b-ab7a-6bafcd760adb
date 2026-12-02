@@ -3,13 +3,15 @@
 覆盖：
   1. 初始下载基线哈希
   2. 启动轮换；轮换进行中下载，明文逐字节一致
-  3. 暂停某包：本轮跳过，始终用旧密钥读取
-  4. 模拟切换失败：失败包保留旧密钥、旧密文；已换好的包不受影响
-  5. 旧密钥仍有依赖 / 轮次未结束时禁止停用
-  6. 重试只处理未换的包；全部完成后轮次收尾
-  7. 解除暂停后暂停包也完成切换
-  8. 全库脱离旧密钥后才允许停用，停用后下载仍逐字节一致
-  9. 第二轮轮换、字节计数与状态复位
+  3. 密文准备期间暂停：立即返回成功、旧密文不改写不计字节、准备结果被丢弃
+  4. 解除暂停后其余包照常切换，该包只成功切换一次、字节只计一次
+  5. 暂停某包：本轮跳过，始终用旧密钥读取
+  6. 模拟切换失败：失败包保留旧密钥、旧密文；已换好的包不受影响
+  7. 旧密钥仍有依赖 / 轮次未结束时禁止停用
+  8. 重试只处理未换的包；全部完成后轮次收尾
+  9. 解除暂停后暂停包也完成切换
+ 10. 全库脱离旧密钥后才允许停用，停用后下载仍逐字节一致
+ 11. 第二轮轮换、字节计数与状态复位
 运行：python tests/selftest.py
 """
 from __future__ import annotations
@@ -85,6 +87,8 @@ def main() -> int:
     os.environ["SEED_SAMPLES"] = "5"
 
     from werkzeug.serving import make_server
+    import logging
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
     from app.web import app  # init_db + 后台线程在此启动
 
     server = make_server("127.0.0.1", 0, app)
@@ -114,8 +118,103 @@ def main() -> int:
     failed_arch = archives[1]
     mid_arch = archives[2]
 
-    # ---------- 1. 暂停 + 启动轮换，轮换中下载 ---------- #
-    print("\n[1] 暂停一个包并启动轮换，轮换进行中下载")
+    # ---------- 1. 密文准备期间暂停：立即生效且不改写 ---------- #
+    print("\n[1] 放慢单包准备，在准备结束前暂停")
+    status, body, _ = http("POST", base + "/api/prepare", {"seconds": 3})
+    check("设置准备放慢 3 秒成功", status == 200 and body.get("prepare_seconds") == 3,
+          str(body))
+    status, rnd, _ = http("POST", base + "/api/rotation/start")
+    check("轮换启动 201", status == 201, str(rnd))
+    new_key = rnd["new_key_id"]
+
+    # 等到后台真的进入 preparing（5 个包都还在旧密钥上）
+    st = wait_state(base, lambda s: s["preparing_archive_id"] is not None, timeout=10)
+    preparing_id = st["preparing_archive_id"]
+    preparing_row = next(a for a in st["archives"] if a["id"] == preparing_id)
+    check("有包进入 preparing 状态", preparing_row["status"] == "preparing")
+    check("准备中的包仍依赖旧密钥", preparing_row["key_id"] == old_key)
+    check("准备开始时本轮已切换数为 0",
+          st["active_round"]["switched_count"] == 0, str(st["active_round"]))
+    check("准备开始时该包本轮改写字节为 0",
+          preparing_row["bytes_rewritten"] == 0)
+    preparing_before = preparing_row
+    ciphertext_len_before = preparing_row["ciphertext_len"]
+
+    # 准备中下载必须仍用旧密钥、逐字节一致
+    blob = download(base, preparing_id)
+    check("准备期间下载逐字节一致",
+          hashlib.sha256(blob).hexdigest() == baseline_hash[preparing_id])
+
+    # 关键：暂停请求必须在准备结束前返回成功（不必等切换完成）
+    t0 = time.time()
+    status, body, _ = http("POST", f"{base}/api/archives/{preparing_id}/pause",
+                           {"paused": True})
+    elapsed = time.time() - t0
+    check("准备结束前暂停返回 200", status == 200, str(body))
+    check("暂停请求未等待准备结束", elapsed < 3.0, f"{elapsed:.2f}s")
+
+    # 准备窗口结束（3 秒延迟已过）后，结果应被丢弃：不改写、不计数
+    time.sleep(3.4)
+    _, st, _ = http("GET", base + "/api/state")
+    row = next(a for a in st["archives"] if a["id"] == preparing_id)
+    check("被暂停的包状态不是 switched", row["status"] != "switched", row["status"])
+    check("被暂停的包仍依赖旧密钥", row["key_id"] == old_key, row["key_id"])
+    check("被暂停的包密文长度未变",
+          row["ciphertext_len"] == ciphertext_len_before,
+          f'{row["ciphertext_len"]} vs {ciphertext_len_before}')
+    check("被暂停的包本轮改写字节仍为 0", row["bytes_rewritten"] == 0,
+          str(row["bytes_rewritten"]))
+    check("本轮已切换数仍为 0（准备结果不计入）",
+          st["active_round"]["switched_count"] == 0, str(st["active_round"]))
+    check("本轮累计改写字节仍为 0",
+          st["active_round"]["bytes_rewritten"] == 0, str(st["active_round"]))
+    blob = download(base, preparing_id)
+    check("暂停后下载仍逐字节一致",
+          hashlib.sha256(blob).hexdigest() == baseline_hash[preparing_id])
+
+    # 解除暂停：该包重新排队，其他包照常切换
+    status, _, _ = http("POST", f"{base}/api/archives/{preparing_id}/pause",
+                        {"paused": False})
+    check("解除暂停成功", status == 200)
+    st = wait_state(base, lambda s: s["active_round"] is None, timeout=30)
+    row = next(a for a in st["archives"] if a["id"] == preparing_id)
+    check("解除暂停后该包最终切换到新密钥",
+          row["key_id"] == new_key and row["status"] == "idle",
+          f'{row["status"]}/{row["key_id"]}')
+    check("该包本轮改写字节只计一次且与密文长度一致",
+          row["bytes_rewritten"] == row["ciphertext_len"] > 0,
+          f'{row["bytes_rewritten"]} vs {row["ciphertext_len"]}')
+    check("其余包照常切换到新密钥",
+          all(a["key_id"] == new_key for a in st["archives"]))
+    import sqlite3
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    done_round = conn.execute(
+        "SELECT * FROM rotation_rounds ORDER BY id DESC LIMIT 1").fetchone()
+    conn.close()
+    check("该轮已收尾", done_round["state"] == "done", dict(done_round))
+    check("本轮已切换数 = 5（该包只成功计一次）",
+          done_round["switched_count"] == 5, dict(done_round))
+    check("本轮累计改写字节 = 各包之和",
+          done_round["bytes_rewritten"]
+          == sum(a["bytes_rewritten"] for a in st["archives"]),
+          dict(done_round))
+    check("本轮无遗留准备状态", st["preparing_archive_id"] is None)
+    for a in st["archives"]:
+        blob = download(base, a["id"])
+        if hashlib.sha256(blob).hexdigest() != baseline_hash[a["id"]]:
+            raise AssertionError("准备/暂停流程后下载不一致: " + a["id"])
+    check("准备/暂停流程后全部下载逐字节一致", True)
+
+    # 恢复无延迟，进入原有场景
+    status, _, _ = http("POST", base + "/api/prepare", {"seconds": 0})
+    check("恢复准备延迟为 0", status == 200)
+
+    # 上一轮已把全部归档迁到 new_key，后续场景以它为“当前旧密钥”
+    old_key = new_key
+
+    # ---------- 2. 暂停 + 启动轮换，轮换中下载 ---------- #
+    print("\n[2] 暂停一个包并启动轮换，轮换进行中下载")
     status, _, _ = http("POST", f"{base}/api/archives/{paused_arch['id']}/pause",
                         {"paused": True})
     check("暂停成功", status == 200)
@@ -281,9 +380,11 @@ def main() -> int:
         "SELECT id, state, switched_count, bytes_rewritten, failed_count "
         "FROM rotation_rounds ORDER BY id").fetchall()
     conn.close()
-    check("两轮历史均落库且为 done",
-          len(rounds) == 2 and all(r[1] == "done" for r in rounds), str(rounds))
-    check("第一轮 failed_count 记录为 1", rounds[0][4] == 1, str(rounds[0]))
+    check("三轮历史均落库且为 done",
+          len(rounds) == 3 and all(r[1] == "done" for r in rounds), str(rounds))
+    check("准备/暂停轮次的 failed_count 为 0", rounds[0][4] == 0, str(rounds[0]))
+    check("含模拟失败轮次的 failed_count 记录为 1",
+          rounds[1][4] == 1, str(rounds[1]))
     for a in st["archives"]:
         blob = download(base, a["id"])
         if hashlib.sha256(blob).hexdigest() != baseline_hash[a["id"]]:

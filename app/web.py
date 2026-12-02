@@ -47,6 +47,19 @@ def create_app() -> Flask:
             return jsonify({"error": str(exc)}), 409
         return jsonify(result)
 
+    @app.post("/api/prepare")
+    def api_prepare_seconds():
+        """调整单包密文准备的额外耗时（秒）；只影响之后领取的包。"""
+        payload = request.get_json(silent=True) or {}
+        raw = payload.get("seconds")
+        if raw is None:
+            raw = request.form.get("seconds", request.args.get("seconds"))
+        try:
+            value = db.set_prepare_seconds(raw)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"prepare_seconds": value})
+
     # ---------------- 单包控制 ---------------- #
     @app.post("/api/archives/<archive_id>/pause")
     def api_pause(archive_id):

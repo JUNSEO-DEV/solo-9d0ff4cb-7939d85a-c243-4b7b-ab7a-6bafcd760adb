@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -16,10 +17,11 @@ from .crypto import (
 )
 
 # 归档状态
-PENDING = "pending"      # 本轮待切换
-SWITCHED = "switched"    # 本轮已切换
-FAILED = "failed"        # 模拟切换失败，仍用旧密钥
-IDLE = "idle"            # 上一轮结束后已切换、当前轮次不涉及
+PENDING = "pending"       # 本轮待切换
+PREPARING = "preparing"   # 正在后台准备新密文（旧密文仍可用旧密钥读取）
+SWITCHED = "switched"     # 本轮已切换
+FAILED = "failed"         # 模拟切换失败，仍用旧密钥
+IDLE = "idle"             # 上一轮结束后已切换、当前轮次不涉及
 
 # 轮次状态
 ROUND_ACTIVE = "active"
@@ -73,6 +75,8 @@ CREATE TABLE IF NOT EXISTS archives (
     fail_simulation     INTEGER NOT NULL DEFAULT 0,
     last_error          TEXT,
     bytes_rewritten     INTEGER NOT NULL DEFAULT 0,
+    preparing_round_id  INTEGER,
+    preparing_token     TEXT,
     updated_at          TEXT NOT NULL
 );
 """
@@ -103,6 +107,21 @@ def init_db(seed: bool = True) -> None:
     """建表；空库时写入若干用首把密钥加密的样例归档。"""
     with _lock, get_conn() as conn:
         conn.executescript(SCHEMA)
+        # 兼容旧库：补上“准备中”相关列（不破坏已有密文）
+        columns = {r["name"] for r in conn.execute(
+            "PRAGMA table_info(archives)")}
+        if "preparing_round_id" not in columns:
+            conn.execute("ALTER TABLE archives ADD COLUMN preparing_round_id INTEGER")
+        if "preparing_token" not in columns:
+            conn.execute("ALTER TABLE archives ADD COLUMN preparing_token TEXT")
+        # 进程重启后可能残留“准备中”状态（准备只在内存里进行），恢复为
+        # 待切换或暂停，让后台线程可以重新领取；旧密文本来就没动。
+        conn.execute(
+            "UPDATE archives SET status=CASE WHEN paused=1 THEN ? ELSE ? END, "
+            "preparing_round_id=NULL, preparing_token=NULL WHERE status=?",
+            (IDLE, PENDING, PREPARING),
+        )
+        conn.commit()
         if not seed or conn.execute(
                 "SELECT 1 FROM archives LIMIT 1").fetchone():
             return
@@ -141,8 +160,12 @@ def get_state() -> dict:
         archives = [dict(r) for r in conn.execute(
             "SELECT id, filename, content_type, plaintext_sha256, key_id, "
             "status, paused, fail_simulation, last_error, bytes_rewritten, "
-            "updated_at, length(ciphertext) AS ciphertext_len "
+            "preparing_round_id, updated_at, "
+            "length(ciphertext) AS ciphertext_len "
             "FROM archives ORDER BY id")]
+        preparing = conn.execute(
+            "SELECT id FROM archives WHERE status=? LIMIT 1",
+            (PREPARING,)).fetchone()
         dependents = {
             r["key_id"]: r["n"]
             for r in conn.execute(
@@ -150,7 +173,14 @@ def get_state() -> dict:
         }
     for key in keys:
         key["dependent_archives"] = dependents.get(key["key_id"], 0)
-    return {"keys": keys, "active_round": active_round, "archives": archives}
+    return {
+        "keys": keys,
+        "active_round": active_round,
+        "archives": archives,
+        # 正在后台准备新密文的包（最多一个）；页面据此提示“准备中”
+        "preparing_archive_id": preparing["id"] if preparing else None,
+        "prepare_seconds": get_prepare_seconds(),
+    }
 
 
 def get_archive(archive_id: str) -> sqlite3.Row | None:
@@ -168,10 +198,37 @@ def get_key_material(conn: sqlite3.Connection, key_id: str) -> bytes:
 
 
 # --------------------------------------------------------------------------- #
+# 单包准备时长（页面可调，便于试跑“准备中被暂停”）
+# --------------------------------------------------------------------------- #
+_prepare_seconds_value = config.PREPARE_SECONDS
+
+
+def get_prepare_seconds() -> float:
+    return _prepare_seconds_value
+
+
+def set_prepare_seconds(seconds) -> float:
+    """设置单包准备耗时；限制在 [0, PREPARE_MAX_SECONDS]。"""
+    global _prepare_seconds_value
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        raise ValueError("准备时长必须是数字（秒）")
+    if value < 0 or value > config.PREPARE_MAX_SECONDS:
+        raise ValueError(f"准备时长需在 0 到 {config.PREPARE_MAX_SECONDS:g} 秒之间")
+    _prepare_seconds_value = value
+    return value
+
+
+# --------------------------------------------------------------------------- #
 # 下载：按归档当前依赖的密钥解密，逐字节还原
 # --------------------------------------------------------------------------- #
 def open_archive(archive_id: str) -> tuple[bytes, sqlite3.Row]:
-    """返回 (明文, 归档行)。密钥不匹配/哈希不符时抛 InvalidToken/ValueError。"""
+    """返回 (明文, 归档行)。密钥不匹配/哈希不符时抛 InvalidToken/ValueError。
+
+    准备中的包不提前换密钥：ciphertext/key_id 只在提交切换时才一起更新，
+    因此这里拿到的始终是可以自洽解密的旧密文。
+    """
     with get_conn() as conn:
         row = conn.execute(
             "SELECT * FROM archives WHERE id=?", (archive_id,)).fetchone()
@@ -194,8 +251,12 @@ def start_rotation() -> dict:
         if existing:
             raise RuntimeError("已有正在进行的轮换轮次，请先等它结束或处理失败包")
 
+        # 旧密钥 = 最近创建的启用密钥（即当前主密钥）。不能按 key_id 排序：
+        # 上一把密钥尚未停用时它仍是启用状态，按 key_id 会误选到最早那把，
+        # 导致新一轮没有任何归档可切而空转收尾。
         old = conn.execute(
-            "SELECT key_id FROM keys WHERE active=1 ORDER BY key_id LIMIT 1"
+            "SELECT key_id FROM keys WHERE active=1 "
+            "ORDER BY rowid DESC LIMIT 1"
         ).fetchone()
         if old is None:
             raise RuntimeError("没有可用的旧密钥")
@@ -214,11 +275,18 @@ def start_rotation() -> dict:
             (old_key_id, new_key_id, _now()),
         )
         round_id = cur.lastrowid
-        # 所有仍依赖旧密钥、且未暂停的包进入待切换；暂停的包保留状态等解除暂停
+        # 所有仍依赖旧密钥的包归零本轮统计；未暂停的进入待切换。暂停的包
+        # 保留状态等解除暂停，但绝不能把上一轮的改写字节算到本轮。
         conn.execute(
-            "UPDATE archives SET status=?, last_error=NULL, bytes_rewritten=0 "
+            "UPDATE archives SET status=?, last_error=NULL, "
+            "bytes_rewritten=0, preparing_round_id=NULL, preparing_token=NULL "
             "WHERE key_id=? AND paused=0",
             (PENDING, old_key_id),
+        )
+        conn.execute(
+            "UPDATE archives SET bytes_rewritten=0, preparing_round_id=NULL, "
+            "preparing_token=NULL WHERE key_id=? AND paused=1",
+            (old_key_id,),
         )
         conn.commit()
         return {"round_id": round_id, "old_key_id": old_key_id,
@@ -226,13 +294,50 @@ def start_rotation() -> dict:
 
 
 def process_one_pending() -> dict | None:
-    """后台线程调用：处理一个待切换包。没有可处理的包时返回 None。"""
+    """后台线程调用：处理一个待切换包。
+
+    分两段执行，中间不持有数据库锁：
+      1. 准备：把状态从 pending 原子地改为 preparing 并领取一个 token，
+         然后在锁外读取旧密文、完成“旧密钥解密 → 哈希校验 → 新密钥加密 →
+         新密文回读校验”。期间旧密文与 key_id 完全不动，下载仍走旧密钥。
+      2. 提交：重新加锁，只有在状态仍是 preparing 且 token 未被轮换（既没被
+         暂停、也没被失败/收尾流程改写）时才一次性写入新密文、新 key_id 并
+         计数。暂停发生在准备结束前时，本次准备结果直接丢弃，不改写、不计数。
+    """
+    claimed = _claim_pending()
+    if claimed is None:
+        return None
+    if claimed.get("result"):
+        return claimed  # 模拟失败，已在领取时记入本轮
+
+    archive_id, round_id, token = claimed["archive_id"], claimed["round_id"], claimed["token"]
+
+    # ---- 准备阶段：锁外进行，允许下载与暂停并发 ---- #
+    try:
+        new_ciphertext = _prepare_ciphertext(archive_id, round_id, token)
+    except Exception as exc:
+        log.exception("prepare failed for %s", archive_id)
+        return _abort_prepare(archive_id, round_id, token, str(exc))
+
+    # ---- 提交阶段：重新校验状态后再落库 ---- #
+    return _commit_prepared(archive_id, round_id, token, new_ciphertext)
+
+
+def _claim_pending() -> dict | None:
+    """加锁领取一个待切换包；没有可处理包时尝试收尾轮次。"""
     with _lock, get_conn() as conn:
         round_row = conn.execute(
             "SELECT * FROM rotation_rounds WHERE state='active' "
             "ORDER BY id DESC LIMIT 1").fetchone()
         if round_row is None:
             return None
+        # 严格串行：已有包在准备新密文时，本 tick 不再领取下一个包
+        busy = conn.execute(
+            "SELECT 1 FROM archives WHERE status=? LIMIT 1",
+            (PREPARING,)).fetchone()
+        if busy:
+            return None
+        # 顺序处理：已被领取但准备尚未结束的包在 preparing 状态，不会重复领取
         row = conn.execute(
             "SELECT * FROM archives WHERE status=? AND paused=0 "
             "ORDER BY id LIMIT 1", (PENDING,)).fetchone()
@@ -240,9 +345,6 @@ def process_one_pending() -> dict | None:
             _maybe_finish_round(conn, round_row)
             conn.commit()
             return None
-
-        old_material = get_key_material(conn, round_row["old_key_id"])
-        new_material = get_key_material(conn, round_row["new_key_id"])
 
         # 模拟切换失败：原密文、原 key_id 完全不动
         if row["fail_simulation"]:
@@ -259,24 +361,127 @@ def process_one_pending() -> dict | None:
             return {"archive_id": row["id"], "result": "failed",
                     "reason": "simulated failure"}
 
-        from .crypto import rewrap  # 局部导入避免循环依赖
-        new_ciphertext, _plaintext = rewrap(
-            row["ciphertext"], old_material, new_material,
-            row["plaintext_sha256"])
+        token = uuid.uuid4().hex
+        conn.execute(
+            "UPDATE archives SET status=?, preparing_round_id=?, "
+            "preparing_token=?, updated_at=? WHERE id=? AND status=?",
+            (PREPARING, round_row["id"], token, _now(), row["id"], PENDING),
+        )
+        conn.commit()
+        return {"archive_id": row["id"], "round_id": round_row["id"],
+                "token": token}
+
+
+def _prepare_ciphertext(archive_id: str, round_id: int, token: str) -> bytes:
+    """锁外准备新密文，返回已自验的新密文。
+
+    只读取密文与密钥，不写归档行：准备期间任何下载都继续用旧密钥读旧密文。
+    """
+    from .crypto import rewrap
+
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM archives WHERE id=? AND status=? AND "
+            "preparing_token=? AND preparing_round_id=?",
+            (archive_id, PREPARING, token, round_id)).fetchone()
+        if row is None:
+            raise LookupError("准备中的归档已被暂停或状态变化")
+        round_row = conn.execute(
+            "SELECT * FROM rotation_rounds WHERE id=?", (round_id,)).fetchone()
+        if round_row is None:
+            raise LookupError("轮次不存在")
+        old_material = get_key_material(conn, round_row["old_key_id"])
+        new_material = get_key_material(conn, round_row["new_key_id"])
+        ciphertext = row["ciphertext"]
+        expected_sha = row["plaintext_sha256"]
+
+    # 可调的准备延迟：只放慢一个包，方便在结束前点暂停
+    delay = get_prepare_seconds()
+    if delay > 0:
+        time.sleep(delay)
+
+    new_ciphertext, _plaintext = rewrap(
+        ciphertext, old_material, new_material, expected_sha)
+    return new_ciphertext
+
+
+def _abort_prepare(archive_id: str, round_id: int, token: str,
+                   error: str) -> dict:
+    """准备阶段异常：恢复为 pending 以便重试，不改动密文与 key_id。
+
+    若期间已被暂停，则落到 idle（由解除暂停时补挂 pending），与正常暂停一致。
+    """
+    with _lock, get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE archives SET status=CASE WHEN paused=1 THEN ? ELSE ? END, "
+            "preparing_round_id=NULL, preparing_token=NULL, last_error=?, "
+            "updated_at=? WHERE id=? AND status=? AND preparing_token=?",
+            (IDLE, PENDING, f"准备新密文失败: {error}", _now(),
+             archive_id, PREPARING, token),
+        )
+        conn.commit()
+        if cur.rowcount == 0:
+            return {"archive_id": archive_id, "result": "discarded",
+                    "reason": "prepare result no longer applicable"}
+    return {"archive_id": archive_id, "result": "prepare_failed",
+            "reason": error}
+
+
+def _commit_prepared(archive_id: str, round_id: int, token: str,
+                     new_ciphertext: bytes) -> dict:
+    """原子提交准备好的新密文；期间被暂停/改写则丢弃结果、不计数。"""
+    with _lock, get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM archives WHERE id=? AND status=? AND "
+            "preparing_token=? AND preparing_round_id=?",
+            (archive_id, PREPARING, token, round_id)).fetchone()
+        round_row = conn.execute(
+            "SELECT * FROM rotation_rounds WHERE id=? AND state='active'",
+            (round_id,)).fetchone()
+        if row is None or round_row is None:
+            # 准备期间被暂停（或轮次已收尾等）：旧密文保持原样，是否重新
+            # 入队由暂停状态决定——暂停中的包解除暂停后再补挂 pending。
+            conn.execute(
+                "UPDATE archives SET status=?, preparing_round_id=NULL, "
+                "preparing_token=NULL, updated_at=? "
+                "WHERE id=? AND status=? AND preparing_token=?",
+                (IDLE, _now(), archive_id, PREPARING, token),
+            )
+            conn.commit()
+            return {"archive_id": archive_id, "result": "discarded",
+                    "reason": "paused or round changed during prepare"}
+
+        # 准备期间被标记模拟故障：按失败处理，旧密文与 key_id 原样保留
+        if row["fail_simulation"]:
+            conn.execute(
+                "UPDATE archives SET status=?, last_error=?, "
+                "preparing_round_id=NULL, preparing_token=NULL, "
+                "bytes_rewritten=0, updated_at=? WHERE id=?",
+                (FAILED, "模拟故障：重封装中途切换失败（旧密文原样保留）",
+                 _now(), archive_id),
+            )
+            conn.execute(
+                "UPDATE rotation_rounds SET failed_count=failed_count+1 "
+                "WHERE id=?", (round_id,))
+            conn.commit()
+            return {"archive_id": archive_id, "result": "failed",
+                    "reason": "simulated failure"}
+
         conn.execute(
             "UPDATE archives SET ciphertext=?, key_id=?, status=?, "
-            "last_error=NULL, bytes_rewritten=?, updated_at=? WHERE id=?",
+            "last_error=NULL, bytes_rewritten=?, preparing_round_id=NULL, "
+            "preparing_token=NULL, updated_at=? WHERE id=?",
             (new_ciphertext, round_row["new_key_id"], SWITCHED,
-             len(new_ciphertext), _now(), row["id"]),
+             len(new_ciphertext), _now(), archive_id),
         )
         conn.execute(
             "UPDATE rotation_rounds SET switched_count=switched_count+1, "
             "bytes_rewritten=bytes_rewritten+? WHERE id=?",
-            (len(new_ciphertext), round_row["id"]),
+            (len(new_ciphertext), round_id),
         )
         _maybe_finish_round(conn, round_row)
         conn.commit()
-        return {"archive_id": row["id"], "result": "switched",
+        return {"archive_id": archive_id, "result": "switched",
                 "new_ciphertext_bytes": len(new_ciphertext)}
 
 
@@ -290,6 +495,12 @@ def _maybe_finish_round(conn: sqlite3.Connection, round_row: sqlite3.Row) -> Non
         "SELECT COUNT(*) AS c FROM archives WHERE status=?", (PENDING,)
     ).fetchone()["c"]
     if pending:
+        return
+    # 后台正在准备新密文的包尚未提交切换，轮次必须等它处理完
+    preparing = conn.execute(
+        "SELECT COUNT(*) AS c FROM archives WHERE status=?", (PREPARING,)
+    ).fetchone()["c"]
+    if preparing:
         return
     failed = conn.execute(
         "SELECT COUNT(*) AS c FROM archives WHERE status=?", (FAILED,)
@@ -330,6 +541,13 @@ def retry_failed() -> dict:
 
 
 def set_paused(archive_id: str, paused: bool) -> None:
+    """暂停/解除暂停。
+
+    暂停一个正在准备新密文的包时：立即把状态从 preparing 改为 idle 并清空
+    token，等于取消这次准备——背景线程随后算出的密文会在提交阶段因 token
+    不匹配被丢弃，旧密文与 key_id 保持原样，本轮计数也不增加。请求不必
+    等待准备结束，可立即返回成功。
+    """
     with _lock, get_conn() as conn:
         row = conn.execute(
             "SELECT status FROM archives WHERE id=?", (archive_id,)
@@ -338,14 +556,33 @@ def set_paused(archive_id: str, paused: bool) -> None:
             raise LookupError(archive_id)
         if row["status"] == SWITCHED:
             raise RuntimeError("已切换完成的包不能再暂停本轮轮换")
-        conn.execute("UPDATE archives SET paused=? WHERE id=?",
-                     (1 if paused else 0, archive_id))
-        # 解除暂停且当前是轮次中的 pending 候选：若它仍是 idle/旧密钥，
-        # start_rotation 时被跳过的包在这里补挂 pending
+        conn.execute(
+            "UPDATE archives SET paused=?, "
+            "status=CASE WHEN ?=1 AND status=? THEN ? ELSE status END, "
+            "preparing_round_id=CASE WHEN ?=1 AND status=? THEN NULL "
+            "  ELSE preparing_round_id END, "
+            "preparing_token=CASE WHEN ?=1 AND status=? THEN NULL "
+            "  ELSE preparing_token END "
+            "WHERE id=?",
+            (1 if paused else 0,
+             1 if paused else 0, PREPARING, IDLE,
+             1 if paused else 0, PREPARING,
+             1 if paused else 0, PREPARING,
+             archive_id),
+        )
+        # 解除暂停：把仍挂在旧密钥、属于本轮但尚未切换的包补回 pending。
+        # 包含 idle 以及（理论上）遗留的失败包；switched 的包不受影响。
         if not paused:
-            conn.execute(
-                "UPDATE archives SET status=? WHERE id=? AND status=?",
-                (PENDING, archive_id, IDLE))
+            round_row = conn.execute(
+                "SELECT * FROM rotation_rounds WHERE state='active' "
+                "ORDER BY id DESC LIMIT 1").fetchone()
+            if round_row is not None:
+                conn.execute(
+                    "UPDATE archives SET status=? WHERE id=? AND status IN (?,?) "
+                    "AND key_id=?",
+                    (PENDING, archive_id, IDLE, FAILED,
+                     round_row["old_key_id"]),
+                )
         conn.commit()
 
 
